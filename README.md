@@ -22,6 +22,10 @@ Open the page in two tabs, enter the same room code in both, and join. The first
 room is its host and starts the match. Bots fill the seats that players leave open. A player who
 joins during a match gets in when it ends. An empty room code means the room `LOBBY`.
 
+**Join as spectator** watches a room without taking a seat, for a shared screen. The camera
+circles the glacier by itself, and the scores and name tags are larger. A spectator can join in
+the middle of a match. Click the picture and use the keys to fly the camera yourself.
+
 On a phone, hold the phone sideways: the left thumb moves, the right thumb looks, and the
 buttons shove, jump and drop the trap.
 

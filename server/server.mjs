@@ -37,8 +37,8 @@ wss.on('connection', (ws, req) => {
     if (isBinary) return;
     let m; try { m = JSON.parse(data); } catch { return; }
     if (!m || typeof m !== 'object') return;
-    if (!room) {                                                   // the first join_lobby picks the room
-      if (m.t !== 'join_lobby') return;
+    if (!room) {                                                   // the first join_lobby or spectate picks the room
+      if (m.t !== 'join_lobby' && m.t !== 'spectate') return;
       const code = String(m.roomCode ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || 'LOBBY';
       if (!rooms.has(code)) {
         if (rooms.size >= MAX_ROOMS) { send({ t: 'error', message: 'The server is full. Join a room that is open.' }); return; }

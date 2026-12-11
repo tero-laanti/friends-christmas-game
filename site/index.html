@@ -205,6 +205,9 @@ body.touch #touch{display:block}
 body.touch .tbtn{display:grid}
 body.touch #hints,body.touch #audioCtl,body.touch #clickHint,body.touch #trapSlot .hint{display:none}
 body.touch #trapSlot{right:max(18px,env(safe-area-inset-right));bottom:126px;min-width:0;padding:8px 12px;pointer-events:auto}
+/* a spectator's screen is read from across the room */
+body.tv #hud{zoom:1.6}
+body.tv #hints,body.tv #clickHint,body.tv #banner.spec{display:none}
 #rotate{display:none;position:fixed;inset:0;z-index:30;align-items:center;justify-content:center;padding:24px;text-align:center;background:#020308;font:900 18px var(--mono);letter-spacing:.14em;text-transform:uppercase}
 @media (orientation:portrait) and (pointer:coarse){#hud:not(.hidden)~#rotate{display:flex}}
 </style>
@@ -333,7 +336,7 @@ body.touch #trapSlot{right:max(18px,env(safe-area-inset-right));bottom:126px;min
             <input id="inUrl" class="hidden" type="text" autocomplete="off" spellcheck="false">
             <label class="lbl" for="inRoom"><svg class="ico" viewBox="0 0 24 24"><path d="M9 4L7 20M17 4l-2 16M4 9h17M3 15h17"/></svg>Room code</label>
             <input id="inRoom" type="text" maxlength="8" placeholder="e.g. FROST" autocomplete="off" spellcheck="false">
-            <div class="btnrow" style="margin-top:1em"><button id="btnConnect" class="btn red"><svg class="ico" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg><span>Connect &amp; join</span></button><button id="btnLeave" class="btn hidden">Leave room</button></div>
+            <div class="btnrow" style="margin-top:1em"><button id="btnConnect" class="btn red"><svg class="ico" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg><span>Connect &amp; join</span></button><button id="btnSpectate" class="btn"><svg class="ico" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg><span>Join as spectator</span></button><button id="btnLeave" class="btn hidden">Leave room</button></div>
             <button id="btnOffline" class="btn gold big">Test Offline (15 AI Bots)</button>
             <div id="status">Not connected. Join a server, or try the offline bot sandbox.</div>
           </div>
@@ -402,6 +405,8 @@ body.touch #trapSlot{right:max(18px,env(safe-area-inset-right));bottom:126px;min
 
    CLIENT -> SERVER
      join_lobby        { name, colorIndex, roomCode }            (re-send to change name / colour)
+     spectate          { roomCode }                              watch the room without a seat: the same
+                       messages with yourId 0, and a match_start in the middle of a running match
      ready_toggle      { }
      host_start_match  { }
      input_tick        { seq, yaw, pitch, moveX, moveZ, jump, shove, useTrap }
@@ -475,6 +480,7 @@ class NetworkClient {
   // typed senders
   joinLobby(name, colorIndex, roomCode) { this.send('join_lobby', { name, colorIndex, roomCode }); }
   readyToggle() { this.send('ready_toggle'); }
+  spectate(roomCode) { this.send('spectate', { roomCode }); }
   hostStartMatch() { this.send('host_start_match'); }
   inputTick(inp) { this.send('input_tick', inp); }
 }
@@ -558,7 +564,7 @@ function snowflakePose(f, u, out) {
       The page runs one for the offline sandbox; the build copies this block into the live server.
    ============================================================================================= */
 const BOT_NAMES = ['SlayBelle', 'NogFeratu', 'CreepyCarol', 'GrimTinsel', 'JingleHells', 'SantaClaws', 'HollyGore', 'ElfReaper',
-  'KrampusKid', 'Frostbite', 'CandyPain', 'YuleBleed', 'GingerDead', 'RigorMittens', 'SilentKnife'];
+  'KrampusKid', 'Frostbite', 'CandyPain', 'YuleBleed', 'GingerDead', 'RigorMittens', 'SilentKnife', 'TinselTerror'];      // 16: a room nobody sits in is all bots
 const TRAP_TYPES = ['bomb', 'freeze', 'jack'];
 
 class GameRoom {
@@ -568,7 +574,7 @@ class GameRoom {
   }
   /** A human's connection. send(msg) takes plain message objects; name is the default player name. */
   connect(send, name = '') {
-    const c = { send, name, p: null, wait: null }; this.conns.add(c);
+    const c = { send, name, p: null, wait: null, spec: false }; this.conns.add(c);
     if (!this.timer) {
       this.last = performance.now(); this.acc = 0;
       this.timer = setInterval(() => {
@@ -590,7 +596,7 @@ class GameRoom {
   }
   shutdown() { clearInterval(this.timer); this.timer = null; this.conns.clear(); }
   /** Server -> every player in the room. */
-  emit(msg) { for (const c of this.conns) if (c.p) c.send(msg); }
+  emit(msg) { for (const c of this.conns) if (c.p || c.spec) c.send(msg); }
   /** Client -> server. */
   receive(c, m) {
     const p = c.p;
@@ -599,7 +605,19 @@ class GameRoom {
       case 'ready_toggle': if (p && this.phase === 'lobby') { p.ready = !p.ready; this._lobby(); } break;
       case 'host_start_match': if (p && p.id === this.hostId && this.phase === 'lobby') this._startMatch(); break;
       case 'input_tick': this._input(p, m); break;
+      case 'spectate': this._watch(c); break;
     }
+  }
+  _watch(c) {
+    if (c.p || c.wait || c.spec) return;
+    c.spec = true;
+    if (this.phase === 'lobby') { this._lobby(); return; }
+    // A match is running: the players still in it, and what lies on the glacier.
+    const players = this.players.filter(p => p.state !== 'dead').map(p => ({ id: p.id, name: p.name, colorIndex: p.colorIndex, x: r4(p.x), z: r4(p.z), yaw: r4(p.yaw) }));
+    c.send({ t: 'match_start', arenaRadius: this.R, serverTime: this.time, yourId: 0, players });
+    for (const f of this.flakes) c.send(Object.assign({ t: 'spawn_snowflake' }, f));
+    for (const pk of this.pickups) c.send({ t: 'spawn_pickup', id: pk.id, x: pk.x, z: pk.z });
+    for (const tr of this.traps) c.send({ t: 'trap_placed', id: tr.id, type: tr.type, ownerId: tr.ownerId, x: r4(tr.x), z: r4(tr.z), tx: r4(tr.tx), tz: r4(tr.tz), fuse: tr.fuse, serverTime: tr.placedAt });
   }
   _bot(colorIndex) {
     const b = this._mk(BOT_NAMES.find(n => !this.players.some(p => p.name === n)), colorIndex, true); b.readyIn = rand(0.4, 3); return b;
@@ -633,7 +651,7 @@ class GameRoom {
   }
   _lobby() {
     const players = this.players.map(p => ({ id: p.id, name: p.name, colorIndex: p.colorIndex, ready: p.ready, isBot: p.isBot }));
-    for (const c of this.conns) if (c.p) c.send({ t: 'lobby_state', roomCode: this.roomCode, hostId: this.hostId, yourId: c.p.id, maxPlayers: 16, players });
+    for (const c of this.conns) if (c.p || c.spec) c.send({ t: 'lobby_state', roomCode: this.roomCode, hostId: this.hostId, yourId: c.p ? c.p.id : 0, maxPlayers: 16, players });
   }
   _startMatch() {
     const n = this.players.length, R = this.R = arenaRadiusFor(n);
@@ -648,7 +666,7 @@ class GameRoom {
         yaw: a, pitch: 0, trapT: rand(2, 7), aggroT: rand(0, 2), targetId: 0 };
     });
     const players = this.players.map(p => ({ id: p.id, name: p.name, colorIndex: p.colorIndex, x: r4(p.x), z: r4(p.z), yaw: r4(p.yaw) }));
-    for (const c of this.conns) if (c.p) c.send({ t: 'match_start', arenaRadius: R, serverTime: this.time, yourId: c.p.id, players });
+    for (const c of this.conns) if (c.p || c.spec) c.send({ t: 'match_start', arenaRadius: R, serverTime: this.time, yourId: c.p ? c.p.id : 0, players });
   }
   _input(p, m) {
     if (this.phase !== 'match' || !p || p.state === 'dead') return;
@@ -846,7 +864,7 @@ class GameRoom {
     if (this.alive <= 1 && this.endAt == null) this.endAt = t + 2.6;
     const players = this.players.map(p => ({ id: p.id, x: r4(p.x), y: r4(p.y), z: r4(p.z), vx: r4(p.vx), vy: r4(p.vy), vz: r4(p.vz), yaw: r4(p.yaw), pitch: r4(p.pitch),
       state: p.state, heldTrap: p.heldTrap, st: r4(p.shoveT), sc: r4(p.shoveCd), sg: r4(p.stagger || 0) }));
-    for (const c of this.conns) if (c.p) c.send({ t: 'world_snapshot', serverTime: t, ack: c.p.lastSeq, alive: this.alive, sudden: this.sudden, players });
+    for (const c of this.conns) if (c.p || c.spec) c.send({ t: 'world_snapshot', serverTime: t, ack: c.p ? c.p.lastSeq : 0, alive: this.alive, sudden: this.sudden, players });
     if (this.endAt != null && t >= this.endAt) {
       const w = this.players.find(p => p.state !== 'dead');
       if (w) { w.place = 1; this.standings.unshift(w.id); }
@@ -1945,7 +1963,7 @@ const G = {
   smooth: V(), lastRender: V(), lastMode: '', qShove: false, qTrap: false, over: null, decorNext: 1, decorId: -1, epoch: 0,
 };
 const cam = { yaw: 0, pitch: 0, tp: 0, orbit: 0 };
-const spec = { on: false, pos: V(), dest: V(), lockId: 0, auto: 0 };
+const spec = { on: false, pos: V(), dest: V(), lockId: 0, auto: 0, tv: false };
 const ui = { paused: false, lockChangeAt: 0, hot: false, device: '' };
 /** Estimated authoritative server clock (plain local time while idling in the lobby). */
 const serverNow = () => nowS() + G.timeOffset;
@@ -2131,6 +2149,7 @@ function markDead(P, m) {
   if (spec.lockId === P.id) spec.lockId = 0;
 }
 function startSpectate() {
+  spec.tv = !G.me;                                             // joined as a spectator: nobody holds the controls
   spec.on = true; spec.pos.copy(camera.position); spec.lockId = 0; cam.tp = 0; spec.auto = 1.6;
   // glide up to a vantage point over the rim, looking back across the glacier
   const d = Math.hypot(spec.pos.x, spec.pos.z) || 1, r = Math.max(d, G.R * 0.75) + 7;
@@ -2206,6 +2225,13 @@ function spectate(dt) {
   if (T && T.dead) { T = null; spec.lockId = 0; }
   if (T && moving) { T = null; spec.lockId = 0; }
   if (T) spec.auto = 0;                         // any fly input releases the lock-on
+  if (moving) spec.tv = false;                  // ... and takes the camera over for the rest of the match
+  if (spec.tv && !T) {
+    const a = nowS() * 0.07, R = G.R;
+    spec.pos.set(Math.sin(a) * R * 1.25, R * 0.7, Math.cos(a) * R * 1.25); camera.position.copy(spec.pos); camera.lookAt(Math.sin(a) * R * 0.5, 0, Math.cos(a) * R * 0.5);      // the whole glacier in frame
+    camE.setFromQuaternion(camera.quaternion); cam.yaw = camE.y; cam.pitch = camE.x;      // a take-over starts from this view
+    return;
+  }
   if (T) {
     const c = T.cur; _v.set(c.x - fx * 7, c.y + 1.4 - fy * 7, c.z - fz * 7);
     if (_v.y < 0.6 && Math.hypot(_v.x, _v.z) < G.R + 1) _v.y = 0.6;
@@ -2319,14 +2345,14 @@ function updateHUD() {
   }
 }
 function updateTags() {
-  const w = innerWidth, h = innerHeight, show = G.phase === 'match' || G.phase === 'podium';
+  const w = innerWidth, h = innerHeight, show = G.phase === 'match' || G.phase === 'podium', big = G.me ? 1 : 2;      // spectator screens: larger tags
   for (const P of G.players.values()) {
     const el = P.tag;
     if (!show || P.dead || (P === G.me && G.phase === 'match')) { if (el.style.display !== 'none') el.style.display = 'none'; continue; }
     const c = P.cur; _v.set(c.x, c.y + 2.3, c.z); const dist = camera.position.distanceTo(_v); _v.project(camera);
     if (_v.z > 1 || _v.z < -1 || Math.abs(_v.x) > 1.15 || Math.abs(_v.y) > 1.15 || dist > 90) { if (el.style.display !== 'none') el.style.display = 'none'; continue; }
     el.style.display = 'block';
-    el.style.transform = `translate(${((_v.x * 0.5 + 0.5) * w).toFixed(1)}px,${((-_v.y * 0.5 + 0.5) * h).toFixed(1)}px) translate(-50%,-100%) scale(${clamp(13 / dist, 0.5, 1.1).toFixed(3)})`;
+    el.style.transform = `translate(${((_v.x * 0.5 + 0.5) * w).toFixed(1)}px,${((-_v.y * 0.5 + 0.5) * h).toFixed(1)}px) translate(-50%,-100%) scale(${(clamp(13 / dist, 0.5, 1.1) * big).toFixed(3)})`;
   }
 }
 
@@ -2388,11 +2414,11 @@ function renderLobby() {
     r.appendChild(d);
   }
   [...$('swatches').children].forEach((b, i) => b.classList.toggle('taken', taken.has(i)));
-  const me = L && L.players.find(p => p.id === L.yourId), host = !!L && L.hostId === L.yourId;
+  const me = L && L.players.find(p => p.id === L.yourId), host = !L || (!!me && L.hostId === L.yourId);
   $('roomLabel').textContent = (L && L.roomCode ? L.roomCode + ' · ' : '') + (L ? L.players.length : 0) + ' / 16 PLAYERS';
-  $('btnReady').disabled = !L; $('btnReadyT').textContent = me && me.ready ? 'Ready' : 'Ready up'; $('btnReady').classList.toggle('on', !!(me && me.ready));
-  $('btnStart').disabled = !host; $('btnStartT').textContent = !L || host ? 'Start match' : 'Waiting for host';
-  $('btnLeave').classList.toggle('hidden', !L); $('btnConnect').disabled = !!L;
+  $('btnReady').disabled = !me; $('btnReadyT').textContent = me && me.ready ? 'Ready' : 'Ready up'; $('btnReady').classList.toggle('on', !!(me && me.ready));
+  $('btnStart').disabled = !me || !host; $('btnStartT').textContent = host ? 'Start match' : 'Waiting for host';
+  $('btnLeave').classList.toggle('hidden', !L); $('btnConnect').disabled = $('btnSpectate').disabled = !!L;
   if (me && me.colorIndex !== settings.colorIndex) setColor(me.colorIndex, false);        // server re-assigned a clashing colour
   if (me && !$('inName').value) $('inName').value = me.name;                              // server named a player who typed no name
 }
@@ -2400,13 +2426,18 @@ $('btnOffline').addEventListener('click', () => {
   audio.unlock(); net.connectLocal(new GameRoom()); net.joinLobby(...joinInfo());
   setStatus('Offline sandbox running: 15 bots are readying up. Hit Start match whenever you like.', 'ok');
 });
-$('btnConnect').addEventListener('click', async () => {
+async function connect(watch) {
   audio.unlock(); const info = joinInfo(), url = settings.url;
   if (!url) { setStatus('Enter a WebSocket URL first.', 'err'); return; }
   setStatus('Connecting to ' + url + ' …');
-  try { await net.connect(url); net.joinLobby(...info); setStatus('Connected. Waiting for the lobby…', 'ok'); }
-  catch (e) { setStatus((e && e.message) || 'Connection failed.', 'err'); }
-});
+  try {
+    await net.connect(url);
+    if (watch) net.spectate(settings.room); else net.joinLobby(...info);
+    setStatus(watch ? 'Connected as a spectator.' : 'Connected. Waiting for the lobby…', 'ok');
+  } catch (e) { setStatus((e && e.message) || 'Connection failed.', 'err'); }
+}
+$('btnConnect').addEventListener('click', () => connect(false));
+$('btnSpectate').addEventListener('click', () => connect(true));
 $('btnLeave').addEventListener('click', () => { net.disconnect(); G.lobby = null; renderLobby(); setStatus('Left the room.'); });
 $('btnReady').addEventListener('click', () => net.readyToggle());
 $('btnStart').addEventListener('click', () => net.hostStartMatch());
@@ -2429,7 +2460,8 @@ function enterMatchUI() {
   for (const id of ['lobby', 'pause', 'podium']) $(id).classList.add('hidden');
   $('hud').classList.remove('hidden'); $('feed').innerHTML = ''; ui.paused = false; input.capture = true;
   hudState.alive = -1; hudState.held = undefined; hudState.hints = ''; hudState.banner = '?'; clearTimeout(podiumT);
-  canvas.focus(); tryLock();
+  document.body.classList.toggle('tv', !G.me);                // joined as a spectator
+  canvas.focus(); if (G.me) tryLock();
 }
 function backToLobby() {
   clearTimeout(podiumT); clearMatch(); for (const k in PS) PS[k].clear(); PF.clear();

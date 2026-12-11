@@ -1,0 +1,15 @@
+{
+  "name": "not-so-silent-night",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "npm run build && SITE=build/site PORT=8080 node build/server/server.cjs",
+    "test": "npm run build && node --test"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "three": "0.187.0",
+    "ws": "^8.18.0"
+  }
+}

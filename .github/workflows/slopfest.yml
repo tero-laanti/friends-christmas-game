@@ -1,0 +1,153 @@
+name: Deploy to Slopfest
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: slopfest-${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  SLOPFEST_DEPLOY_URL: https://deploy.slopfest.dev
+  MANIFEST: slopfest.json
+
+jobs:
+  deploy:
+    name: Build and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the game
+        uses: actions/checkout@v7
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - name: Download the Slopfest deploy command
+        run: curl -fsSL --retry 3 -o "$RUNNER_TEMP/slopfest.mjs" "$SLOPFEST_DEPLOY_URL/slopfest.mjs"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+
+      - name: Validate slopfest.json
+        id: manifest
+        run: node "$RUNNER_TEMP/slopfest.mjs" validate --manifest "$MANIFEST"
+
+      - name: Build
+        if: steps.manifest.outputs.method == 'command'
+        working-directory: ${{ steps.manifest.outputs.root }}
+        env:
+          BUILD_COMMAND: ${{ steps.manifest.outputs.build_command }}
+        run: bash -eo pipefail -c "$BUILD_COMMAND"
+
+      - name: Cache Godot
+        if: steps.manifest.outputs.method == 'godot'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/slopfest-godot/${{ steps.manifest.outputs.godot_version }}
+          key: slopfest-godot-${{ steps.manifest.outputs.godot_version }}-linux-x86_64-web${{ steps.manifest.outputs.server_godot_preset && '-server' || '' }}
+
+      - name: Install Godot
+        if: steps.manifest.outputs.method == 'godot'
+        env:
+          GODOT_VERSION: ${{ steps.manifest.outputs.godot_version }}
+          SERVER_PRESET: ${{ steps.manifest.outputs.server_godot_preset }}
+        run: |
+          set -euo pipefail
+          dir="$HOME/.cache/slopfest-godot/$GODOT_VERSION"
+          if [ ! -x "$dir/godot" ]; then
+            base="https://github.com/godotengine/godot-builds/releases/download/$GODOT_VERSION"
+            mkdir -p "$dir/templates"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/godot.zip" "$base/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+            unzip -q -o "$RUNNER_TEMP/godot.zip" -d "$dir"
+            mv "$dir/Godot_v${GODOT_VERSION}_linux.x86_64" "$dir/godot"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/templates.tpz" "$base/Godot_v${GODOT_VERSION}_export_templates.tpz"
+            # Only the web templates are needed, and the Linux one for a server; the full archive is
+            # about 1 GB unpacked.
+            wanted=('templates/web*' 'templates/version.txt')
+            if [ -n "$SERVER_PRESET" ]; then wanted+=('templates/linux_release.x86_64'); fi
+            unzip -q -j -o "$RUNNER_TEMP/templates.tpz" "${wanted[@]}" -d "$dir/templates"
+            rm -f "$RUNNER_TEMP/godot.zip" "$RUNNER_TEMP/templates.tpz"
+          fi
+          templates="$HOME/.local/share/godot/export_templates/$(cat "$dir/templates/version.txt")"
+          mkdir -p "$templates"
+          cp "$dir"/templates/* "$templates/"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      # Godot keeps imported assets in .godot/ and imports again only what changed since.
+      - name: Find the Godot import cache
+        id: import-cache
+        if: steps.manifest.outputs.method == 'godot'
+        working-directory: ${{ steps.manifest.outputs.root }}
+        env:
+          PROJECT: ${{ steps.manifest.outputs.godot_project }}
+          GODOT_VERSION: ${{ steps.manifest.outputs.godot_version }}
+        # actions/cache refuses a path with "." inside, such as "././.godot".
+        run: |
+          echo "path=$(realpath -m --relative-to="$GITHUB_WORKSPACE" "$PROJECT/.godot")" >> "$GITHUB_OUTPUT"
+          echo "prefix=slopfest-godot-import-$GODOT_VERSION-linux-x86_64-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Godot import cache
+        id: restore-import-cache
+        if: steps.manifest.outputs.method == 'godot'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.import-cache.outputs.path }}
+          key: ${{ steps.import-cache.outputs.prefix }}
+          restore-keys: ${{ steps.import-cache.outputs.prefix }}
+
+      - name: Import with Godot
+        id: import
+        if: steps.manifest.outputs.method == 'godot'
+        working-directory: ${{ steps.manifest.outputs.root }}
+        env:
+          PROJECT: ${{ steps.manifest.outputs.godot_project }}
+          PREFIX: ${{ steps.import-cache.outputs.prefix }}
+          RESTORED: ${{ steps.restore-import-cache.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          godot --headless --path "$PROJECT" --import
+          # Godot's import records, names and contents. A new hash is a new import worth saving.
+          hash=$(find "$PROJECT/.godot/" -path '*/imported/*.md5' -print0 | sort -z | xargs -0r sha256sum | sha256sum | cut -c1-16)
+          # A saved key can't be saved again, so each key ends with the run that saved it.
+          if [[ "$RESTORED" != "$PREFIX$hash-"* ]]; then echo "key=$PREFIX$hash-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"; fi
+
+      # Saved right after the import, so a later failure or timeout still keeps it.
+      - name: Save the Godot import cache
+        if: steps.import.outputs.key != ''
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.import-cache.outputs.path }}
+          key: ${{ steps.import.outputs.key }}
+
+      - name: Export with Godot
+        if: steps.manifest.outputs.method == 'godot'
+        working-directory: ${{ steps.manifest.outputs.root }}
+        env:
+          PROJECT: ${{ steps.manifest.outputs.godot_project }}
+          PRESET: ${{ steps.manifest.outputs.godot_preset }}
+          OUTPUT: ${{ steps.manifest.outputs.output }}
+          SERVER_PRESET: ${{ steps.manifest.outputs.server_godot_preset }}
+          SERVER_FOLDER: ${{ steps.manifest.outputs.server_folder }}
+          SERVER_FILE: ${{ steps.manifest.outputs.server_godot_file }}
+        run: |
+          set -euo pipefail
+          out="$PWD/$OUTPUT"
+          # Godot refuses to export into a folder that doesn't exist yet.
+          mkdir -p "$out"
+          godot --headless --path "$PROJECT" --export-release "$PRESET" "$out/index.html"
+          if [ -n "$SERVER_PRESET" ]; then
+            server="$PWD/$SERVER_FOLDER"
+            mkdir -p "$server"
+            godot --headless --path "$PROJECT" --export-release "$SERVER_PRESET" "$server/$SERVER_FILE"
+          fi
+
+      - name: Deploy
+        run: node "$RUNNER_TEMP/slopfest.mjs" deploy --manifest "$MANIFEST" --url "$SLOPFEST_DEPLOY_URL"

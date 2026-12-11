@@ -1,0 +1,15 @@
+{
+  "name": "Not So Silent Night",
+  "slug": "not-so-silent-night",
+  "description": "16 elves on one glacier. Screaming snowflakes fall from the sky. Dodge them, shove your rivals off the edge and be the last elf standing.",
+  "build": "npm ci && npm run build",
+  "output": "build/site",
+  "players": { "min": 1, "max": 16 },
+  "controls": ["keyboard", "mouse", "gamepad", "touch"],
+  "multiplayer": "online",
+  "server": {
+    "folder": "build/server",
+    "start": "node server.cjs",
+    "paths": ["/ws"]
+  }
+}
